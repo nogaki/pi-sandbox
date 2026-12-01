@@ -66,7 +66,7 @@ pi install npm:pi-sandbox
 
 #### Configure
 Add a config like this either to Pi's global agent directory (by default, `~/.pi/agent/sandbox.json`; respects `PI_CODING_AGENT_DIR`) or to `.pi/sandbox.json` (local).
-The local config is loaded only when Pi trusts the project. Scalar settings in the local config take precedence over global settings, except `allowProcessSignals`, which is global-only. The
+The local config is loaded only when Pi trusts the project. Scalar settings in the local config take precedence over global settings, except `allowProcessSignals`, `allowUnsandboxed`, and `network.approvalMode`, which are global-only. The
 path and domain arrays from both files are combined and deduplicated, so a
 project can add permissions without repeating the global configuration. Built-in
 defaults are used for an array only when neither file configures it.
@@ -85,8 +85,10 @@ Note below that the order of precedence for filesystem read and write are opposi
   "enableAccessRequestTool": false, // Enable sandbox_status and sandbox_request_access
   "sandboxUserShell": false,       // Sandbox commands entered with `!`. Defaults to true
   "permissionPromptTimeoutSeconds": 600, // Defaults to 10 minutes; 0 waits indefinitely
+  "allowUnsandboxed": false,       // Global-only: allow one exact command to run outside the sandbox after /sandbox approvals
   "allowBrowserProcess": true,     // If you want to use agent-browser or similar Chrome setup
   "network": {
+    "approvalMode": "ask",         // Global-only: "ask" (default) prompts; "auto" reviews unmatched domains with a model
     "allowLocalBinding": true,     // ditto
     "allowAllUnixSockets": true,   // ditto
     "allowUnauthenticatedSocksProxy": true, // Enables Git-over-SSH on macOS
@@ -120,6 +122,8 @@ Note below that the order of precedence for filesystem read and write are opposi
 pi --no-sandbox                  disable sandboxing for the session
 Alt+S                            toggle sandboxing on/off for the session
 /sandbox                         show current configuration and session allowances
+/sandbox network auto|ask        switch automatic network review for this session
+/sandbox approvals               review pending unsandboxed escape-hatch requests
 /sandbox-enable                  enable the sandbox for this session
 /sandbox-disable                 disable the sandbox for this session
 /sandbox-allow domain <url>      prompt to add a domain to allowedDomains
@@ -132,6 +136,27 @@ current rules, including session-only grants, and `sandbox_request_access` to as
 for additional access with a reason. Already-allowed requests do not prompt.
 Approvals return the actual rule and scope to the agent, including any edits you
 make in the permission prompt.
+
+### Unsandboxed escape hatch (opt-in)
+
+A bash call with `dangerouslyDisableSandbox: true` asks to run that one command
+outside the sandbox. It does not run immediately: the call returns a pending
+approval ID instead. Review the queue with `/sandbox approvals`, then approve or
+refuse each request. An approval is bound to the exact raw command, `cwd`, whether
+`timeout` was present and its value, and the current session. It is single-use: the
+retry must pass the returned `unsandboxedApprovalId` together with
+`dangerouslyDisableSandbox: true`, and a mismatch or a second retry is refused.
+
+This is disabled by default. Enable it only in the **global** config with
+`"allowUnsandboxed": true`; a project-local config cannot grant it, and the
+sandbox must be initialized with a dialog-capable UI. While an approval is
+pending, other work can continue. Long commands are paged through the final tail
+in the approval dialog, and refusal is terminal. Pending and approved records are
+cleared when the sandbox is disabled or the session ends or switches.
+
+No filesystem, network, or socket isolation applies to an approved command, and
+self-protection is not enforced. Prefer a normal sandboxed command; grant access
+with `/sandbox-allow` when possible.
 
 ## What it does
 
@@ -193,6 +218,13 @@ consistently.
 | Path in `denyWrite` | Hard-blocked, no prompt |
 | Domain in `deniedDomains` | Hard-blocked at OS level, no prompt |
 
+On Linux, a `denyWrite` literal that does not exist when a bash command starts is
+omitted for that command, since bubblewrap cannot bind a placeholder over a missing
+path; the command can then create it. The check runs before every command, so the
+path is blocked again from the next command once it exists. This applies to missing
+literals only: globs are still ignored for bash on Linux, and a target whose deepest
+existing ancestor is a symlink keeps its rule.
+
 Bash filesystem errors do not identify whether a read, write, or execution was
 blocked. In particular, `Operation not permitted` does not imply a write failure,
 and `command not found` can mean an executable is unreadable inside the sandbox.
@@ -209,6 +241,66 @@ allow all domains; pi-sandbox shows a warning when this is configured because it
 removes per-domain prompts and can be easy to add accidentally. `allowWrite` uses prefix
 matching, so `.` covers the entire current working directory. Write access also
 implies read access; paths do not need to be repeated in `allowRead`.
+
+### Automatic network review
+
+Set `"approvalMode": "auto"` under `network` in the **global** config to review
+destinations that no explicit rule covers instead of prompting. The default is
+`"ask"`, which keeps the normal prompt. A project-local `approvalMode` is
+ignored. `/sandbox network auto|ask` switches the mode for the current session
+without rewriting the global config, and re-running a command always starts a
+fresh review instead of reusing an earlier grant. `deniedDomains` is checked
+first, then `allowedDomains`; only unmatched destinations are reviewed. Each
+approval is bound to one command and one exact `host:port`, and every unparsable,
+truncated, failed, or denied review fails closed. A review still running is
+cancelled when the command exits, times out, or is cancelled, and a verdict that
+arrives after the command ended is treated as a denial.
+
+Auto review is available on Ubuntu 26.04 only and applies to agent `bash` calls,
+not `!command`. It is refused with an explicit error when the sandbox cannot
+prove that all egress goes through its proxy: `network.parentProxy`,
+`network.httpProxyPort`, `network.socksProxyPort`, an
+`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variable, an allowed
+UNIX socket, or `allowUnauthenticatedSocksProxy` (another local process could
+use the proxy without auth). Reviewer models are tried in this order, using only
+an exact registered provider/model pair: DeepSeek
+(`commandcode/deepseek/deepseek-v4.1-flash`, `opencode-go/deepseek-v4.1-flash`),
+Luna (`openai/gpt-6-luna`, `openai-codex/gpt-6-luna`,
+`opencode-go/gpt-6-luna`), Haiku (`anthropic/claude-haiku-5-5`,
+`anthropic-api/claude-haiku-5-5`, `opencode-go/claude-haiku-5-5`), then the
+current session model. Each send
+attempt is appended as a `sandbox-network-review` session entry with the exact
+`provider`/`model` and `host:port`, before a verdict exists; the decision is
+appended as a second entry. The command text is not recorded there.
+`sandbox_status` reports the active approval mode, the number of reviews this
+session used, allowed, and denied, and the tokens and cost returned by the
+reviewer for allowed and denied reviews alike. `/sandbox status` shows the same
+counts and usage.
+Project-local config cannot enable this setting.
+
+Auto review only runs while the sandbox session is initialized. If the initial
+sandbox initialization fails, pi-sandbox keeps running bash without the sandbox
+as before, and no destination is reviewed in that state.
+
+On Linux the runtime relies on its bundled `apply-seccomp` helper to block new
+UNIX sockets. Auto review is refused when the runtime's dependency check reports
+any error or warning, including a missing seccomp helper, because the sandbox
+cannot then confirm that UNIX-socket egress stays behind the proxy. That API does
+not prove the helper ran for a specific command, so auto review also assumes the
+runtime's default seccomp setup stays active.
+
+**Privacy:** the reviewer receives the whole command text (including any
+configured shell command prefix) and the requested `host:port`. A command can
+contain secrets or sensitive data, and that text is sent unchanged to the
+selected model provider. Use auto review only when that provider is trusted with
+command contents.
+
+**Scope of the check:** the reviewer sees a hostname and port, not the resolved
+address. A valid public DNS name can still resolve to a loopback, link-local, or
+private address, or change its answer later (DNS rebinding), so an approval for
+`example.org:443` is not a claim about which IP address the connection reaches.
+Treat auto review as a check on the requested destination name, not as IP-level
+reachability control.
 
 `allowUnauthenticatedSocksProxy` is enabled by default on macOS so Git-over-SSH
 works with the built-in `nc`. Domain filtering still applies, but another local process

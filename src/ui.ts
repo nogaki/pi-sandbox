@@ -14,6 +14,7 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 
+import { paginateText } from "./approval-paging.ts";
 import {
   DEFAULT_CONFIG,
   DEFAULT_PERMISSION_PROMPT_TIMEOUT_SECONDS,
@@ -47,6 +48,33 @@ interface PromptOption {
 }
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+/** Characters per non-TUI dialog page; keeps a title inside a ~24-row screen. */
+const DIALOG_TITLE_PAGE_SIZE = 800;
+/** Characters per TUI title page; wrapped, so this is several rendered lines. */
+const TUI_TITLE_PAGE_SIZE = 500;
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** Wrap plain text to `width` columns without styling. */
+function wrapPlainText(text: string, width: number): string[] {
+  const lines: string[] = [];
+  let line = "";
+  let lineWidth = 0;
+  // Iterate whole grapheme clusters: splitting "❤️" into two code points
+  // measures the heart as one column but renders two, truncating it away.
+  for (const { segment } of graphemeSegmenter.segment(text)) {
+    const segmentWidth = visibleWidth(segment);
+    if (line && lineWidth + segmentWidth > width) {
+      lines.push(line);
+      line = "";
+      lineWidth = 0;
+    }
+    line += segment;
+    lineWidth += segmentWidth;
+  }
+  lines.push(line);
+  return lines;
+}
 
 export function permissionPromptTimeoutMs(timeoutSeconds: unknown): number | undefined {
   const resolvedTimeoutSeconds =
@@ -194,6 +222,31 @@ async function renderPermissionDialog(
     blockedKind: "permission",
     ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
   };
+  const abort = (): PermissionPromptResult => ({ action: "abort", value: originalValue });
+
+  // An oversized title is spread over select pages; the answers stay the same.
+  const pages = paginateText(title, DIALOG_TITLE_PAGE_SIZE);
+  if (pages.length > 1) {
+    const nextLabel = "Next page →";
+    const abortLabel = options.find((option) => option.action === "abort")?.label ?? "Abort";
+    for (let index = 0; index < pages.length; index++) {
+      const last = index === pages.length - 1;
+      const pageLabels = last ? labels : [nextLabel, abortLabel];
+      const picked = await ctx.ui.select(
+        `Page ${index + 1}/${pages.length}\n${pages[index]}`,
+        pageLabels,
+        dialogOptions,
+      );
+      if (signal.aborted || picked === undefined || !pageLabels.includes(picked)) return abort();
+      if (last) {
+        const option = options[labels.indexOf(picked)];
+        if (option === undefined || option.action === "abort") return abort();
+        return { action: option.action, value: originalValue };
+      }
+      if (picked !== nextLabel) return abort();
+    }
+  }
+
   const picked = await ctx.ui.select(title, labels, dialogOptions);
   if (signal.aborted) return { action: "abort", value: originalValue };
   const index = picked === undefined ? -1 : labels.indexOf(picked);
@@ -246,6 +299,9 @@ async function renderPermissionPrompt(
       }
       const input = new Input();
       let selectedIndex = 0;
+      // A long title is paged in place; a short one keeps the single-screen render.
+      const titlePages = paginateText(title, TUI_TITLE_PAGE_SIZE);
+      let titlePage = 0;
       let pendingAction: PermissionChoice | null = null;
       let editing = false;
       let componentFocused = false;
@@ -338,7 +394,25 @@ async function renderPermissionPrompt(
           updateFocus();
         },
         render(width: number): string[] {
-          const lines = [truncateToWidth(theme.fg("warning", title), width)];
+          const paged = titlePages.length > 1;
+          const titleLines = paged
+            ? [
+                ...wrapPlainText(titlePages[titlePage] ?? "", width).map((line) =>
+                  truncateToWidth(theme.fg("warning", line), width),
+                ),
+                truncateToWidth(
+                  theme.fg(
+                    "dim",
+                    `Page ${titlePage + 1}/${titlePages.length}` +
+                      (titlePage < titlePages.length - 1 ? " · →/pgdn next" : " · ←/pgup prev"),
+                  ),
+                  width,
+                ),
+              ]
+            : wrapPlainText(title, width).map((line) =>
+                truncateToWidth(theme.fg("warning", line), width),
+              );
+          const lines = [...titleLines];
           if (remainingSeconds !== undefined) {
             lines.push(
               truncateToWidth(
@@ -433,6 +507,18 @@ async function renderPermissionPrompt(
             pendingAction = null;
             tui.requestRender();
             return;
+          }
+          if (titlePages.length > 1) {
+            if (matchesKey(data, Key.right) || matchesKey(data, Key.pageDown)) {
+              titlePage = Math.min(titlePages.length - 1, titlePage + 1);
+              tui.requestRender();
+              return;
+            }
+            if (matchesKey(data, Key.left) || matchesKey(data, Key.pageUp)) {
+              titlePage = Math.max(0, titlePage - 1);
+              tui.requestRender();
+              return;
+            }
           }
           for (let i = 0; i < options.length; i++) {
             const option = options[i]!;
@@ -581,6 +667,7 @@ export function formatSandboxConfiguration(
     "Sandbox Configuration",
     `  Project config: ${paths.projectPath}`,
     `  Global config:  ${paths.globalPath}`,
+    `  Unsandboxed escape hatch: ${config.allowUnsandboxed ? "enabled (global config only)" : "disabled"}`,
     "",
     "Network (bash + !cmd):",
     ...(config.network?.disabled
@@ -593,6 +680,9 @@ export function formatSandboxConfiguration(
           `  Denied domains:  ${config.network?.deniedDomains?.join(", ") || "(none)"}`,
           ...(allowances.domains.length
             ? [`  Session allowed: ${allowances.domains.join(", ")}`]
+            : []),
+          ...(config.network?.approvalMode === "auto"
+            ? ["  Auto review: enabled for unmatched domains (global config only)"]
             : []),
         ]),
     "",

@@ -20,10 +20,24 @@ export type SandboxConfig = Omit<SandboxRuntimeConfig, "network" | "filesystem">
   sandboxUserShell?: boolean;
   enableAccessRequestTool?: boolean;
   permissionPromptTimeoutSeconds?: number;
+  /**
+   * Allow one exact bash command to run outside the sandbox after an explicit
+   * per-command user approval. Only the global config may enable this; a
+   * project-local config is ignored. Off by default.
+   */
+  allowUnsandboxed?: boolean;
   network?: NonNullable<SandboxRuntimeConfig["network"]> & {
     allowUnauthenticatedSocksProxy?: boolean;
     /** Route ordinary `ssh` commands through the sandbox SOCKS proxy. */
     sshProxy?: boolean;
+    /**
+     * Review otherwise-unmatched destinations with a model instead of prompting.
+     * Only the global config may enable this; project-local config is ignored.
+     * Ubuntu 26.04 only; see README. `auto: true` is the legacy alias.
+     */
+    approvalMode?: "auto" | "ask";
+    /** @deprecated Use `approvalMode`. */
+    auto?: boolean;
     /**
      * Disable network sandboxing entirely (no `--unshare-net`, no proxy) while
      * keeping filesystem sandboxing. The sandboxed process gets direct network
@@ -56,7 +70,9 @@ export const DEFAULT_CONFIG: SandboxConfig = {
   sandboxUserShell: true,
   enableAccessRequestTool: false,
   permissionPromptTimeoutSeconds: DEFAULT_PERMISSION_PROMPT_TIMEOUT_SECONDS,
+  allowUnsandboxed: false,
   network: {
+    approvalMode: "ask",
     allowUnauthenticatedSocksProxy: process.platform === "darwin",
     sshProxy: true,
     allowedDomains: [
@@ -121,8 +137,21 @@ export function mergeConfigLayers(
     ...merged,
     // Cross-sandbox signals can affect unrelated host processes; only global config may grant them.
     allowProcessSignals: globalConfig.allowProcessSignals === true,
+    // The unsandboxed escape hatch bypasses all isolation, so a project cannot enable it.
+    allowUnsandboxed: globalConfig.allowUnsandboxed === true,
     network: {
       ...merged.network,
+      // Auto review weakens the default ask flow, so only global config can set
+      // the mode; a project-local value is ignored. Keep the legacy `auto` flag.
+      approvalMode:
+        globalConfig.network?.approvalMode === "auto" ||
+        (globalConfig.network?.approvalMode !== "ask" && globalConfig.network?.auto === true)
+          ? "auto"
+          : "ask",
+      auto: globalConfig.network?.auto === true,
+      // Only an explicit boolean `true` may turn network isolation off; treat
+      // malformed values from a hand-edited config as "not disabled".
+      disabled: merged.network?.disabled === true,
       allowedDomains:
         mergeConfiguredArray(
           defaults.network?.allowedDomains,

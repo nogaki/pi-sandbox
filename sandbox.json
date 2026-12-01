@@ -1,8 +1,10 @@
 {
   "enabled": true,
+  "allowUnsandboxed": false,
   "permissionPromptTimeoutSeconds": 600,
   "allowBrowserProcess": true,
   "network": {
+    "approvalMode": "ask",
     "allowLocalBinding": true,
     "allowUnauthenticatedSocksProxy": true,
     "allowAllUnixSockets": true,

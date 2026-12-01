@@ -1,11 +1,16 @@
-import type { ISandboxManager, SandboxRuntimeConfig } from "@carderne/sandbox-runtime";
-
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  createSandboxManager,
+  type ISandboxManager,
+  type NetworkHostPattern,
+  type SandboxDependencyCheck,
+  type SandboxRuntimeConfig,
+} from "@carderne/sandbox-runtime";
 import { type BashOperations, getShellConfig } from "@earendil-works/pi-coding-agent";
 
 import { type SandboxConfig } from "./config.ts";
@@ -59,8 +64,141 @@ const canonicalizeFilesystemPatterns = (paths: string[], baseCwd?: string) =>
 const isPlatformLinuxOrAndroid = (platform: NodeJS.Platform) =>
   platform === "linux" || platform === "android";
 
+/**
+ * The runtime strips a trailing `/**` to the directory itself, then drops any
+ * remaining glob on Linux because bubblewrap needs real paths. A literal target
+ * that is absent gets a placeholder bind, which breaks the command; skip it in a
+ * per-command wrap override so the session config stays untouched. Re-evaluated
+ * on every command, so a target created later is protected again.
+ */
+const RUNTIME_GLOB_CHARS = /[*?[\]]/;
+
+function isMissingLiteralTarget(path: string): boolean {
+  const literal = path.replace(/\/\*\*$/, "") || "/";
+  if (RUNTIME_GLOB_CHARS.test(literal)) return false;
+  try {
+    lstatSync(literal);
+    return false;
+  } catch (error) {
+    // Only a confirmed absence is skipped: a broken symlink still lstats, and an
+    // unreadable target must keep its deny rule rather than fail open.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+  // lstat follows intermediate components, so a dangling parent symlink also
+  // reports ENOENT. Walk up to the deepest existing ancestor: a plain missing
+  // directory can be skipped, but an existing symlink keeps the rule as written.
+  for (let ancestor = dirname(literal); ; ancestor = dirname(ancestor)) {
+    try {
+      return !lstatSync(ancestor).isSymbolicLink();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      if (ancestor === dirname(ancestor)) return false;
+    }
+  }
+}
+
+function denyWriteWrapConfig(
+  manager: ISandboxManager,
+  platform: NodeJS.Platform,
+): Partial<SandboxRuntimeConfig> | undefined {
+  if (!isPlatformLinuxOrAndroid(platform)) return undefined;
+  const config = manager.getConfig();
+  if (!config?.filesystem || config.filesystem.disabled) return undefined;
+  const denyWrite = config.filesystem.denyWrite.filter((path) => !isMissingLiteralTarget(path));
+  // The runtime treats a per-call filesystem override as enabled, so only pass
+  // one when filesystem sandboxing is live; other fields fall back to the session.
+  return { filesystem: { denyWrite } } as Partial<SandboxRuntimeConfig>;
+}
+
 export function supportsSandboxPlatform(platform: NodeJS.Platform = process.platform): boolean {
   return platform === "darwin" || isPlatformLinuxOrAndroid(platform);
+}
+
+const EXTERNAL_PROXY_ENV = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+] as const;
+
+function ubuntuRelease(): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const release = readFileSync("/etc/os-release", "utf-8");
+    // Both `ID=ubuntu` and `ID="ubuntu"` are valid os-release syntax.
+    if (!/^ID="?ubuntu"?$/m.test(release)) return undefined;
+    return /^VERSION_ID="?([^"\n]+)"?$/m.exec(release)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Auto review relies on every egress going through the per-command proxy. An
+ * upstream proxy or an allowed UNIX socket can carry traffic around that
+ * boundary, so refuse auto instead of claiming isolation we cannot verify.
+ * Runtime dependency errors and warnings (including a missing seccomp helper)
+ * mean the same boundary cannot be confirmed.
+ */
+export function networkAutoBlocker(
+  config: SandboxConfig,
+  dependencies?: SandboxDependencyCheck,
+): string | undefined {
+  const release = ubuntuRelease();
+  if (release !== "26.04") {
+    return `network.auto is supported on Ubuntu 26.04 only (platform: ${process.platform}${
+      release ? `, Ubuntu ${release}` : ""
+    })`;
+  }
+  if (dependencies?.errors.length) {
+    return `network.auto requires a working sandbox: ${dependencies.errors.join("; ")}`;
+  }
+  if (dependencies?.warnings.length) {
+    return `network.auto cannot verify sandbox isolation: ${dependencies.warnings.join("; ")}`;
+  }
+  const parentProxy = config.network?.parentProxy;
+  if (parentProxy?.http || parentProxy?.https) {
+    return "network.auto cannot guarantee isolation with network.parentProxy configured";
+  }
+  // An external proxy replaces the runtime's own proxy and does its own
+  // filtering, so it never asks the reviewer.
+  if (config.network?.httpProxyPort !== undefined || config.network?.socksProxyPort !== undefined) {
+    return "network.auto cannot review traffic through network.httpProxyPort or network.socksProxyPort";
+  }
+  // mitmProxy hands matched traffic to an external proxy, so the per-connection
+  // review never sees every egress.
+  if (config.network?.mitmProxy) {
+    return "network.auto cannot review traffic sent to network.mitmProxy";
+  }
+  const proxyVariable = EXTERNAL_PROXY_ENV.find((name) => process.env[name]?.trim());
+  if (proxyVariable) {
+    return `network.auto cannot guarantee isolation with ${proxyVariable} set`;
+  }
+  if (config.network?.allowAllUnixSockets) {
+    return "network.auto cannot guarantee isolation with network.allowAllUnixSockets";
+  }
+  if (resolveUnixSockets(config)?.length) {
+    return "network.auto cannot guarantee isolation with allowed UNIX sockets";
+  }
+  // Without authentication, another local process can use the per-command
+  // SOCKS proxy and bypass the per-connection review.
+  if (config.network?.allowUnauthenticatedSocksProxy) {
+    return "network.auto cannot guarantee isolation with network.allowUnauthenticatedSocksProxy";
+  }
+  return undefined;
+}
+
+export interface AutoNetworkOptions {
+  /** Runtime config for the dedicated per-command session. */
+  runtimeConfig: SandboxRuntimeConfig;
+  /** Bind the reviewer to one command; unmatched hosts are reviewed at connect time. */
+  createApproval: (
+    command: string,
+    /** Aborted when the command ends; a verdict after that must be denied. */
+    signal?: AbortSignal,
+  ) => (destination: NetworkHostPattern) => Promise<boolean>;
 }
 
 function sandboxRuntimeReadPaths(platform: NodeJS.Platform): string[] {
@@ -69,7 +207,15 @@ function sandboxRuntimeReadPaths(platform: NodeJS.Platform): string[] {
   // apply-seccomp executes inside the Bubblewrap namespace, so broad rules
   // such as denyRead: ["/home"] must not hide the runtime's bundled helper.
   const runtimeEntryUrl = import.meta.resolve("@carderne/sandbox-runtime");
-  return [fileURLToPath(new URL("../vendor/seccomp", runtimeEntryUrl))];
+  let helperUrl: URL;
+  try {
+    helperUrl = new URL("../vendor/seccomp", runtimeEntryUrl);
+  } catch {
+    // A non-file resolver (for example a test loader serving the runtime from a
+    // data: URL) has no vendor directory to expose.
+    return [];
+  }
+  return [fileURLToPath(helperUrl)];
 }
 
 export function resolveAllowances(
@@ -108,11 +254,15 @@ export function buildRuntimeConfig(
   // Strip `allowedDomains` from the spread so the disabled branch can truly omit
   // it (it is re-added below in the non-disabled branch).
   const {
-    disabled: networkDisabled,
+    disabled: networkDisabledFlag,
     allowedDomains: _allowedDomains,
     allowSSHAgentSocket: _allowSSHAgentSocket,
+    auto: _auto,
     ...networkConfig
   } = config.network ?? {};
+  // Only an explicit boolean `true` may turn network isolation off. A malformed
+  // value from a hand-edited config must fail closed and stay sandboxed.
+  const networkDisabled = networkDisabledFlag === true;
 
   const runtimeConfig: SandboxRuntimeConfig = {
     network: {
@@ -280,63 +430,152 @@ export function createSandboxedBashOps(
   manager: ISandboxManager,
   shellPath?: string,
   sshProxy = true,
+  auto?: AutoNetworkOptions,
 ): BashOperations {
+  /**
+   * Auto review needs a reviewer bound to this command and a fresh proxy that
+   * only exists for it. A failure here is fatal: the command must not fall back
+   * to running outside the sandbox.
+   */
+  const startAutoManager = async (
+    command: string,
+    signal?: AbortSignal,
+  ): Promise<ISandboxManager | undefined> => {
+    if (!auto) return undefined;
+    if (signal?.aborted) throw new Error("aborted");
+    const dedicated = createSandboxManager();
+    try {
+      const approve = auto.createApproval(command, signal);
+      // Enforce the late-verdict rule at the trust boundary too: the runtime
+      // reads this return value to decide egress.
+      await dedicated.initialize(auto.runtimeConfig, async (destination) => {
+        if (signal?.aborted) return false;
+        const allowed = await approve(destination);
+        return allowed && signal?.aborted !== true;
+      });
+      return dedicated;
+    } catch (error) {
+      try {
+        await dedicated.reset();
+      } catch {
+        // Ignore cleanup errors; the initialization failure is what matters.
+      }
+      throw new Error(
+        `Sandbox network auto initialization failed: ${error instanceof Error ? error.message : error}`,
+      );
+    }
+  };
+
   return {
     async exec(command, cwd, { onData, signal, timeout, env }) {
+      // Check before any manager or reviewer work: an already cancelled command
+      // must not initialize a proxy, call the reviewer, or spawn anything.
+      if (signal?.aborted) throw new Error("aborted");
       if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
 
       const { shell, args } = getShellConfig(shellPath);
-
-      // OpenSSH does not honor ALL_PROXY, unlike most of the tools that use
-      // the sandbox network proxy. Install a shell function so ordinary
-      // `ssh host` commands use the runtime's local SOCKS proxy too. This is
-      // deliberately opt-in at the config layer, but enabled by default.
-      const socksProxyPort = sshProxy ? manager.getSocksProxyPort() : undefined;
-      const sshProxyCommand =
-        process.platform === "darwin" && socksProxyPort !== undefined
-          ? `ssh() { /usr/bin/ssh -o 'ProxyCommand=/usr/bin/nc -X 5 -x localhost:${socksProxyPort} %h %p' "$@"; }; `
-          : "";
-      const wrappedCommand = await manager.wrapWithSandbox(`${sshProxyCommand}${command}`, shell);
-
-      const child = spawn(shell, [...args, wrappedCommand], {
-        cwd,
-        env,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-      let timedOut = false;
-      let timeoutHandle: NodeJS.Timeout | undefined;
-
-      const killProcessGroup = () => {
-        if (!child.pid) return;
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          child.kill("SIGKILL");
-        }
-      };
-
-      if (timeout !== undefined && timeout > 0) {
-        timeoutHandle = setTimeout(() => {
-          timedOut = true;
-          killProcessGroup();
-        }, timeout * 1000);
-      }
-
-      child.stdout?.on("data", onData);
-      child.stderr?.on("data", onData);
-      signal?.addEventListener("abort", killProcessGroup, { once: true });
+      // A review that outlives the command must be cancelled, so no verdict
+      // lands after the connection it was meant to police is gone.
+      const reviewAbort = new AbortController();
+      const abortReview = () => reviewAbort.abort();
+      signal?.addEventListener("abort", abortReview, { once: true });
+      let autoManager: ISandboxManager | undefined;
+      let wrapped = false;
 
       try {
-        const exitCode = await waitForChildProcess(child);
+        autoManager = await startAutoManager(command, reviewAbort.signal);
+        const commandManager = autoManager ?? manager;
+        // Initialization may have taken a while; the command could be cancelled by now.
         if (signal?.aborted) throw new Error("aborted");
-        if (timedOut) throw new Error(`timeout:${timeout}`);
-        return { exitCode };
+        // OpenSSH does not honor ALL_PROXY, unlike most of the tools that use
+        // the sandbox network proxy. Install a shell function so ordinary
+        // `ssh host` commands use the runtime's local SOCKS proxy too. This is
+        // deliberately opt-in at the config layer, but enabled by default.
+        const socksProxyPort = sshProxy ? commandManager.getSocksProxyPort() : undefined;
+        const sshProxyCommand =
+          process.platform === "darwin" && socksProxyPort !== undefined
+            ? `ssh() { /usr/bin/ssh -o 'ProxyCommand=/usr/bin/nc -X 5 -x localhost:${socksProxyPort} %h %p' "$@"; }; `
+            : "";
+        const wrappedCommand = await commandManager.wrapWithSandbox(
+          `${sshProxyCommand}${command}`,
+          shell,
+          denyWriteWrapConfig(commandManager, process.platform),
+        );
+        wrapped = true;
+        if (signal?.aborted) throw new Error("aborted");
+
+        const child = spawn(shell, [...args, wrappedCommand], {
+          cwd,
+          env,
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        let timedOut = false;
+        let timeoutHandle: NodeJS.Timeout | undefined;
+
+        const killProcessGroup = () => {
+          if (!child.pid) return;
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            child.kill("SIGKILL");
+          }
+        };
+
+        if (timeout !== undefined && timeout > 0) {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            // The connection is about to be killed, so a pending verdict can
+            // no longer apply to it.
+            reviewAbort.abort();
+            killProcessGroup();
+          }, timeout * 1000);
+        }
+
+        child.stdout?.on("data", onData);
+        child.stderr?.on("data", onData);
+        signal?.addEventListener("abort", killProcessGroup, { once: true });
+        child.once("exit", abortReview);
+        // An abort that fired while wrapping would have missed the listener.
+        if (signal?.aborted) killProcessGroup();
+
+        try {
+          const exitCode = await waitForChildProcess(child);
+          if (signal?.aborted) throw new Error("aborted");
+          if (timedOut) throw new Error(`timeout:${timeout}`);
+          return { exitCode };
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+          child.removeListener("exit", abortReview);
+          signal?.removeEventListener("abort", killProcessGroup);
+        }
       } finally {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        signal?.removeEventListener("abort", killProcessGroup);
-        manager.cleanupAfterCommand();
+        // Run on every path, including abort after wrapping and a failed spawn,
+        // so per-command mount points and bridges are not leaked.
+        signal?.removeEventListener("abort", abortReview);
+        reviewAbort.abort();
+        if (autoManager) {
+          // A successful wrap may have created per-command mounts, so release
+          // them on the dedicated manager before tearing its session down.
+          if (wrapped) {
+            try {
+              autoManager.cleanupAfterCommand();
+            } catch {
+              // Ignore cleanup errors; reset still runs.
+            }
+          }
+          try {
+            await autoManager.reset();
+          } catch {
+            // Ignore cleanup errors.
+          }
+        } else if (wrapped) {
+          // A wrap may have created per-command state. If wrapping never
+          // succeeded (including an auto init failure), the shared manager has
+          // nothing to clean up for this command.
+          manager.cleanupAfterCommand();
+        }
       }
     },
   };
