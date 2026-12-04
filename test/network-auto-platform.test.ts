@@ -81,3 +81,21 @@ test("auto review is restricted to Ubuntu 26.04", () => {
     "Ubuntu 26.04 with a safe proxy setup must be accepted",
   );
 });
+
+test("auto review accepts an explicit opt-in to unrestricted Unix sockets", () => {
+  osRelease = 'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="26.04"\n';
+  const config = {
+    ...safeConfig,
+    network: { ...safeConfig.network, allowAllUnixSockets: true },
+  };
+  assert.equal(withoutProxyEnv(() => networkAutoBlocker(config)), undefined);
+  assert.match(
+    withoutProxyEnv(() =>
+      networkAutoBlocker({
+        ...config,
+        network: { ...config.network, allowUnixSockets: ["/tmp/example.sock"] },
+      }),
+    ) ?? "",
+    /allowed UNIX sockets/,
+  );
+});

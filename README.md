@@ -257,11 +257,11 @@ cancelled when the command exits, times out, or is cancelled, and a verdict that
 arrives after the command ended is treated as a denial.
 
 Auto review is available on Ubuntu 26.04 only and applies to agent `bash` calls,
-not `!command`. It is refused with an explicit error when the sandbox cannot
-prove that all egress goes through its proxy: `network.parentProxy`,
+not `!command`. It is refused with an explicit error for these configurations:
+`network.parentProxy`,
 `network.httpProxyPort`, `network.socksProxyPort`, an
 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variable, an allowed
-UNIX socket, or `allowUnauthenticatedSocksProxy` (another local process could
+UNIX socket listed individually, or `allowUnauthenticatedSocksProxy` (another local process could
 use the proxy without auth). Reviewer models are tried in this order, using only
 an exact registered provider/model pair: DeepSeek
 (`commandcode/deepseek/deepseek-v4.1-flash`, `opencode-go/deepseek-v4.1-flash`),
@@ -282,12 +282,10 @@ Auto review only runs while the sandbox session is initialized. If the initial
 sandbox initialization fails, pi-sandbox keeps running bash without the sandbox
 as before, and no destination is reviewed in that state.
 
-On Linux the runtime relies on its bundled `apply-seccomp` helper to block new
-UNIX sockets. Auto review is refused when the runtime's dependency check reports
-any error or warning, including a missing seccomp helper, because the sandbox
-cannot then confirm that UNIX-socket egress stays behind the proxy. That API does
-not prove the helper ran for a specific command, so auto review also assumes the
-runtime's default seccomp setup stays active.
+On Linux the runtime uses its bundled `apply-seccomp` helper to block new
+UNIX sockets. Explicitly setting `network.allowAllUnixSockets: true` skips that
+helper. In both `ask` and `auto`, connections through UNIX sockets are outside
+network approval. All runtime dependency checks for `auto` still apply.
 
 **Privacy:** the reviewer receives the whole command text (including any
 configured shell command prefix) and the requested `host:port`. A command can

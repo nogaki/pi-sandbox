@@ -136,11 +136,9 @@ function ubuntuRelease(): string | undefined {
 }
 
 /**
- * Auto review relies on every egress going through the per-command proxy. An
- * upstream proxy or an allowed UNIX socket can carry traffic around that
- * boundary, so refuse auto instead of claiming isolation we cannot verify.
- * Runtime dependency errors and warnings (including a missing seccomp helper)
- * mean the same boundary cannot be confirmed.
+ * Auto review covers connections through the per-command proxy. An explicit
+ * allowAllUnixSockets opt-in permits local IPC outside that review. All other
+ * proxy, socket-list, and runtime dependency checks still apply.
  */
 export function networkAutoBlocker(
   config: SandboxConfig,
@@ -175,9 +173,6 @@ export function networkAutoBlocker(
   const proxyVariable = EXTERNAL_PROXY_ENV.find((name) => process.env[name]?.trim());
   if (proxyVariable) {
     return `network.auto cannot guarantee isolation with ${proxyVariable} set`;
-  }
-  if (config.network?.allowAllUnixSockets) {
-    return "network.auto cannot guarantee isolation with network.allowAllUnixSockets";
   }
   if (resolveUnixSockets(config)?.length) {
     return "network.auto cannot guarantee isolation with allowed UNIX sockets";
