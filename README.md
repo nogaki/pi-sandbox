@@ -120,7 +120,7 @@ Note below that the order of precedence for filesystem read and write are opposi
 
 ```
 pi --no-sandbox                  disable sandboxing for the session
-Alt+S                            toggle sandboxing on/off for the session
+Alt+Shift+S                      toggle sandboxing on/off for the session
 /sandbox                         show current configuration and session allowances
 /sandbox network auto|ask        switch automatic network review for this session
 /sandbox approvals               review pending unsandboxed escape-hatch requests

@@ -1146,7 +1146,7 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.registerShortcut(Key.alt("s"), {
+  pi.registerShortcut(Key.altShift("s"), {
     description: "Toggle sandbox on/off for this session",
     handler: toggleSandbox,
   });
