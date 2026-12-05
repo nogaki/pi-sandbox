@@ -15,7 +15,7 @@ import {
 import { Key } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
-import { paginateApprovals, paginateText } from "./approval-paging.ts";
+import { paginateApprovals } from "./approval-paging.ts";
 import {
   addDomainToConfig,
   addReadPathToConfig,
@@ -433,90 +433,71 @@ export default function (pi: ExtensionAPI) {
     record: UnsandboxedApproval,
   ): Promise<"back" | "close"> {
     const signal = approvalDialogSignal(ctx);
-    // Small pages keep the forwarded detail inside a parent TUI screen.
-    const pages = paginateText(unsandboxedDetail(record.request), 480);
     const back = "Back";
-    const previous = "← Previous page";
-    const next = "Next page →";
     const approve = "Approve exact retry";
     const refuse = "Refuse";
-    let page = 0;
-
-    while (true) {
-      const state = record.state;
-      const last = page === pages.length - 1;
-      const actionable = last && (state === "pending" || state === "approved");
-      const options = [
-        back,
-        ...(page > 0 ? [previous] : []),
-        ...(last ? [] : [next]),
-        ...(actionable ? [approve, refuse] : []),
-      ];
-      const action = await ctx.ui.select(
-        `⚠ Unsandboxed approval ${record.id.slice(0, 8)} (${state}, page ${page + 1}/${pages.length})\n${pages[page]}`,
-        options,
-        { signal },
-      );
-      // Cancel, abort, or an answer this page never offered grants nothing and
-      // must close the flow instead of reopening a list the user already left.
-      if (signal.aborted || action === undefined || !options.includes(action)) return "close";
-      if (action === back) return "back";
-      // The queue can change while a dialog is open; re-check before acting.
-      if (unsandboxedApprovals.get(record.id) !== record || record.state !== state) return "close";
-      if (action === next) {
-        page++;
-        continue;
-      }
-      if (action === previous) {
-        page--;
-        continue;
-      }
-      if (action === refuse) {
-        refuseUnsandboxedApproval(unsandboxedApprovals, record.id);
-        ctx.ui.notify(`Unsandboxed approval ${record.id} refused.`, "info");
-        return "close";
-      }
-      if (action === approve && record.state !== "pending") {
-        ctx.ui.notify(
-          `Unsandboxed approval ${record.id.slice(0, 8)} is already approved; retry the command to use it.`,
-          "info",
-        );
-        return "close";
-      }
-      if (action !== approve) return "close";
-
-      // Selecting approve is the explicit approval; no second dialog.
-      if (signal.aborted) return "close";
-
-      const failure = unsandboxedPolicyFailure(ctx, loadConfig(ctx.cwd, projectTrusted), signal);
-      if (failure) {
-        ctx.ui.notify(`Sandbox approval not granted: ${failure}.`, "warning");
-        return "close";
-      }
-      if (unsandboxedApprovals.get(record.id) !== record || record.state !== "pending")
-        return "close";
-      if (!approveUnsandboxedApproval(unsandboxedApprovals, record.id, record.request))
-        return "close";
-
-      const retry = unsandboxedRetryInput(record);
-      try {
-        pi.sendMessage(
-          {
-            customType: "sandbox-unsandboxed-approval",
-            content:
-              "The user approved one exact unsandboxed bash retry. " +
-              `Call bash with exactly these arguments: ${JSON.stringify(retry)}`,
-            display: true,
-            details: retry,
-          },
-          { triggerTurn: true, deliverAs: "steer" },
-        );
-      } catch {
-        // Keep the approved record so the human can retry or refuse it later.
-        ctx.ui.notify(`Approval retained (${record.id}); retry notification failed.`, "warning");
-      }
+    const state = record.state;
+    const options = [
+      back,
+      ...(state === "pending" || state === "approved" ? [approve, refuse] : []),
+    ];
+    // One dialog with the whole detail: the select title wraps, so nothing is hidden.
+    const action = await ctx.ui.select(
+      `⚠ Unsandboxed approval ${record.id.slice(0, 8)} (${state})\n${unsandboxedDetail(record.request)}`,
+      options,
+      { signal },
+    );
+    // Cancel, abort, or an answer this dialog never offered grants nothing and
+    // must close the flow instead of reopening a list the user already left.
+    if (signal.aborted || action === undefined || !options.includes(action)) return "close";
+    if (action === back) return "back";
+    // The queue can change while a dialog is open; re-check before acting.
+    if (unsandboxedApprovals.get(record.id) !== record || record.state !== state) return "close";
+    if (action === refuse) {
+      refuseUnsandboxedApproval(unsandboxedApprovals, record.id);
+      ctx.ui.notify(`Unsandboxed approval ${record.id} refused.`, "info");
       return "close";
     }
+    if (action === approve && record.state !== "pending") {
+      ctx.ui.notify(
+        `Unsandboxed approval ${record.id.slice(0, 8)} is already approved; retry the command to use it.`,
+        "info",
+      );
+      return "close";
+    }
+    if (action !== approve) return "close";
+
+    // Selecting approve is the explicit approval; no second dialog.
+    if (signal.aborted) return "close";
+
+    const failure = unsandboxedPolicyFailure(ctx, loadConfig(ctx.cwd, projectTrusted), signal);
+    if (failure) {
+      ctx.ui.notify(`Sandbox approval not granted: ${failure}.`, "warning");
+      return "close";
+    }
+    if (unsandboxedApprovals.get(record.id) !== record || record.state !== "pending")
+      return "close";
+    if (!approveUnsandboxedApproval(unsandboxedApprovals, record.id, record.request))
+      return "close";
+
+    const retry = unsandboxedRetryInput(record);
+    try {
+      pi.sendMessage(
+        {
+          customType: "sandbox-unsandboxed-approval",
+          content:
+            "The user approved one exact unsandboxed bash retry. " +
+            `Call bash with exactly these arguments: ${JSON.stringify(retry)}`,
+          display: true,
+          details: retry,
+        },
+        { triggerTurn: true, deliverAs: "steer" },
+      );
+    } catch {
+      // Keep the approved record so the human can retry or refuse it later.
+      ctx.ui.notify(`Approval retained (${record.id}); retry notification failed.`, "warning");
+    }
+    return "close";
   }
 
   async function manageUnsandboxedApprovals(ctx: ExtensionCommandContext): Promise<void> {

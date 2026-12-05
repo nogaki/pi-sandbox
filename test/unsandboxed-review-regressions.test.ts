@@ -304,29 +304,19 @@ test("an answer that was not among the offered queue options is rejected", async
   assert.match(retry.text, /refused/);
 });
 
-test("approve is rejected when the current page does not offer it", async (t) => {
+test("a long command is shown whole in one approval dialog", async (t) => {
   const f = await fixture(t);
-  // A long command needs a second detail page; approve is only offered last.
-  const command = `printf forged-page-approve; # ${"x".repeat(4000)}`;
-  const id = await f.request(command);
+  const command = `printf long-command; # ${"x".repeat(4000)}-END`;
+  await f.request(command);
 
-  let forged = false;
-  f.setSelectHandler((call) => {
-    if (forged) return undefined;
-    if (call.title.startsWith("Unsandboxed approvals")) return pendingLabel(call);
-    forged = true;
-    return "Approve exact retry";
-  });
+  f.setSelectHandler((call) =>
+    call.title.startsWith("Unsandboxed approvals") ? pendingLabel(call) : undefined,
+  );
   await f.command("approvals");
 
-  assert.equal(
-    f.selectCalls().length,
-    2,
-    "an option that the page did not offer must close the dialog",
-  );
-  const retry = await f.execute(APPROVED_RETRY(command, id));
-  assert.equal(retry.result.isError, true, retry.text);
-  assert.match(retry.text, /refused/);
+  const detail = f.selectCalls()[1];
+  assert.ok(detail?.title.includes("-END"), "the tail must be on the first detail dialog");
+  assert.ok(detail?.options.includes("Approve exact retry"));
 });
 
 test("cancelling a detail dialog does not reopen the approval list", async (t) => {

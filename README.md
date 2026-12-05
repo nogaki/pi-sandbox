@@ -150,8 +150,8 @@ retry must pass the returned `unsandboxedApprovalId` together with
 This is disabled by default. Enable it only in the **global** config with
 `"allowUnsandboxed": true`; a project-local config cannot grant it, and the
 sandbox must be initialized with a dialog-capable UI. While an approval is
-pending, other work can continue. Long commands are paged through the final tail
-in the approval dialog, and refusal is terminal. Pending and approved records are
+pending, other work can continue. The approval dialog shows the whole command on
+one page, and refusal is terminal. Pending and approved records are
 cleared when the sandbox is disabled or the session ends or switches.
 
 No filesystem, network, or socket isolation applies to an approved command, and
