@@ -17,6 +17,8 @@ export type SandboxConfig = Omit<SandboxRuntimeConfig, "network" | "filesystem">
     denyMandatoryCwdFiles?: boolean;
   };
   enabled?: boolean;
+  /** Global-only: env vars layered over the host env of every sandboxed command. */
+  env?: Record<string, string>;
   sandboxUserShell?: boolean;
   enableAccessRequestTool?: boolean;
   permissionPromptTimeoutSeconds?: number;
@@ -135,6 +137,8 @@ export function mergeConfigLayers(
 
   return {
     ...merged,
+    // The host shell that launches the sandbox sees these, so `.pi/sandbox.json` must not set BASH_ENV etc.
+    env: globalConfig.env,
     // Cross-sandbox signals can affect unrelated host processes; only global config may grant them.
     allowProcessSignals: globalConfig.allowProcessSignals === true,
     // The unsandboxed escape hatch bypasses all isolation, so a project cannot enable it.

@@ -37,6 +37,7 @@ import {
   matchesPattern,
   resolveWritePermission,
 } from "./policy.ts";
+import { withSandboxEnv } from "./sandbox-env.ts";
 import {
   createSandboxedBashOps,
   initializeSandbox,
@@ -869,6 +870,7 @@ export default function (pi: ExtensionAPI) {
         }
         return createBashToolDefinition(ctx.cwd, {
           ...base,
+          spawnHook: (spawn) => ({ ...spawn, env: { ...spawn.env, ...config.env } }),
           operations: createSandboxedBashOps(
             sandboxManager,
             userShellPath,
@@ -986,13 +988,13 @@ export default function (pi: ExtensionAPI) {
         }
       }
     }
-    return {
+    return withSandboxEnv(config.env, {
       operations: createSandboxedBashOps(
         sandboxManager,
         userShellPath,
         loadConfig(ctx.cwd, projectTrusted).network?.sshProxy !== false,
       ),
-    };
+    });
   });
 
   pi.on("tool_call", async (event, ctx) => {

@@ -84,6 +84,7 @@ Note below that the order of precedence for filesystem read and write are opposi
   "enabled": true,
   "enableAccessRequestTool": false, // Enable sandbox_status and sandbox_request_access
   "sandboxUserShell": false,       // Sandbox commands entered with `!`. Defaults to true
+  "env": { "TZ": "Asia/Tokyo" },   // Global-only: extra env vars for sandboxed commands
   "permissionPromptTimeoutSeconds": 600, // Defaults to 10 minutes; 0 waits indefinitely
   "allowUnsandboxed": false,       // Global-only: allow one exact command to run outside the sandbox after /sandbox approvals
   "allowBrowserProcess": true,     // If you want to use agent-browser or similar Chrome setup
